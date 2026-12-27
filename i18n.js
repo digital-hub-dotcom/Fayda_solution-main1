@@ -358,6 +358,8 @@
     "@username (e.g. Ermi1as)": { am: "@username (ምሳሌ፡ Ermi1as)", om: "@username (fkn. Ermi1as)", ti: "@username (ንኣብነት፡ Ermi1as)", so: "@username (tusaale Ermi1as)", aa: "@username (fkn. Ermi1as)" },
     "Send to Telegram": { am: "ወደ ቴሌግራም ላክ", om: "Gara Telegram Ergi", ti: "ናብ ቴሌግራም ስደድ", so: "U Dir Telegram", aa: "Telegramal Rub" },
     "Transfer Latest ID": { am: "የመጨረሻውን ካርድ ላክ", om: "Kaardii Dhihoo Ergi", ti: "ናይ መወዳእታ ካርድ ስደድ", so: "Dir Kaarkii Ugu Dambeeyay", aa: "Ellecaboh Kaardi Rub" },
+    "✈ Send to Telegram": { am: "✈ ወደ ቴሌግራም ላክ", om: "✈ Gara Telegram Ergi", ti: "✈ ናብ ቴሌግራም ስደድ", so: "✈ U Dir Telegram", aa: "✈ Telegramal Rub" },
+    "✈ Send Official PDF to Telegram": { am: "✈ ኦፊሴላዊ PDF ወደ ቴሌግራም ላክ", om: "✈ PDF Ofiisaa Gara Telegram Ergi", ti: "✈ ኦፊሴላዊ PDF ናብ ቴሌግራም ስደድ", so: "✈ PDF Rasmiga ah u Dir Telegram", aa: "✈ PDF Telegramal Rub" },
     "Download JSON": { am: "JSON አውርድ", om: "JSON Buusi", ti: "JSON ኣውርድ", so: "Soo Deji JSON", aa: "JSON Oobis" },
     "Clear": { am: "አጽዳ", om: "Qulqulleessi", ti: "ኣጽሪ", so: "Nadiifi", aa: "Dug" },
     "+ Add More": { am: "+ ተጨማሪ ጨምር", om: "+ Dabalata Dabali", ti: "+ ተወሳኺ ወስኽ", so: "+ Ku Dar Kale", aa: "+ Osos" },
