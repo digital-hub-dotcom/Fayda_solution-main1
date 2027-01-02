@@ -891,13 +891,260 @@ let U = Lg("user"),
     return true;
   };
 
-  const dlBlob = (blob, n, skipAutoTg = false, tgLabel = "") => {
+  // v559: Simultaneous 3-Part Download Action + Per-Item Idempotency Locks + Async History Writer
+  const _inFlightActionLocks = new Map();
+  const _committedHistoryKeys = new Set();
+
+  function _buildItemIdempotencyKey({ email, taskType, recordFormat, jobId, itemIndex = 0, fcn = "", fileName = "", size = 0 }) {
+    const normEmail = String(email || "guest").trim().toLowerCase();
+    const digits = String(fcn || "").replace(/\D/g, "");
+    const normName = _cleanDisplayName(fileName || fcn || "Document").toLowerCase().replace(/[^a-z0-9\u1200-\u137f]+/g, "");
+    const itemIdentity = digits.length >= 12 ? `fcn:${digits}` : `name:${normName}:${Number(size) || 0}`;
+    return `${normEmail}|${taskType}|${recordFormat}|${jobId || "single"}|${itemIndex}|${itemIdentity}`;
+  }
+
+  function _acquireActionLock(key, ttlMs = 15000) {
+    const now = Date.now();
+    if ((_inFlightActionLocks.get(key) || 0) > now) return false;
+    _inFlightActionLocks.set(key, now + ttlMs);
+    return true;
+  }
+
+  function _releaseActionLock(key) {
+    _inFlightActionLocks.delete(key);
+  }
+
+  function _openDownloadsViewSafe(blobUrl, filename, signedHttpsUrl = "") {
+    const tg = window.Telegram && window.Telegram.WebApp;
+    try {
+      let bar = document.getElementById("fayda-dl-access-bar");
+      if (!bar) {
+        bar = document.createElement("div");
+        bar.id = "fayda-dl-access-bar";
+        bar.style.cssText = "position:fixed;left:12px;right:12px;bottom:74px;z-index:9999;background:#0f172a;color:#fff;padding:10px 14px;border-radius:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;box-shadow:0 8px 24px rgba(0,0,0,.28);font-size:13px";
+        document.body.appendChild(bar);
+      }
+      const openTarget = signedHttpsUrl || blobUrl || "";
+      bar.innerHTML =
+        `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">✓ Saved: <b>${_escTgHtml(filename)}</b></span>` +
+        `<div style="display:flex;gap:8px;flex-shrink:0">` +
+        (openTarget ? `<a href="${openTarget}" target="_blank" rel="noopener" style="background:#0f766e;color:#fff;padding:5px 10px;border-radius:8px;text-decoration:none;font-weight:700">Open File</a>` : "") +
+        `<button type="button" id="fayda-dl-bar-close" style="background:transparent;border:0;color:#cbd5e1;font-weight:700;cursor:pointer">✕</button>` +
+        `</div>`;
+      const cls = bar.querySelector("#fayda-dl-bar-close");
+      if (cls) cls.onclick = () => bar.remove();
+      clearTimeout(bar._hideTimer);
+      bar._hideTimer = setTimeout(() => { try { bar.remove(); } catch (_) {} }, 9000);
+    } catch (_) {}
+
+    if (signedHttpsUrl && /^https:\/\//i.test(signedHttpsUrl) && tg && typeof tg.downloadFile === "function" && (typeof tg.isVersionAtLeast !== "function" || tg.isVersionAtLeast("8.0"))) {
+      try { tg.downloadFile({ url: signedHttpsUrl, file_name: _safeTgDlFileName(filename) }); } catch (_) {}
+    }
+  }
+
+  async function _recordHomeTaskHistoryAsync(opts) {
+    if (!opts || opts.sourceOrigin === "history") return null;
+    const taskType = String(opts.taskType || "pdf_to_card");
+    const isPdfOnly = taskType === "pdf_download" || opts.recordFormat === "pdf_only";
+    const recordFormat = isPdfOnly ? "pdf_only" : "normal_color_id_card";
+    const fcnVal = String(opts.fcn || "—");
+    const cleanFile = _cleanDisplayName(opts.file || fcnVal || "Document");
+    const idemKey = opts.idempotencyKey || _buildItemIdempotencyKey({
+      email: (U && U.email) || "guest",
+      taskType,
+      recordFormat,
+      jobId: opts.batchJobId || opts.jobId || `job_${Date.now()}`,
+      itemIndex: Number(opts.itemIndex || 0),
+      fcn: fcnVal,
+      fileName: cleanFile,
+      size: Number(opts.fileSize || 0)
+    });
+    if (_committedHistoryKeys.has(idemKey)) return null;
+    _committedHistoryKeys.add(idemKey);
+
+    const nowMs = Number(opts.t || Date.now());
+    const entry = {
+      clientId: opts.clientId || _makeClientId(),
+      idempotencyKey: idemKey,
+      taskType,
+      recordFormat,
+      sourceOrigin: "home",
+      batchJobId: opts.batchJobId || null,
+      itemIndex: Number(opts.itemIndex || 0),
+      email: (U && U.email) || "guest",
+      fcn: fcnVal,
+      file: cleanFile,
+      kind: isPdfOnly ? "otp_pdf" : (taskType === "fan_to_card" ? "otp_card" : (opts.kind || "convert")),
+      profileMode: isPdfOnly ? "pdf" : "color",
+      fileExt: isPdfOnly ? "pdf" : "png",
+      device: _detectDeviceLabel(),
+      tgSent: Boolean(opts.tgSent),
+      tgFileId: String(opts.tgFileId || ""),
+      downloadUrl: String(opts.downloadUrl || ""),
+      seq: H.length + 1,
+      t: nowMs,
+      ts: nowMs,
+      expiresAt: nowMs + _HIST_TTL_MS,
+      img: isPdfOnly ? "" : (opts.img || ""),
+      hasImg: !isPdfOnly && Boolean(opts.img),
+      snap: isPdfOnly ? null : (opts.snap || null)
+    };
+    return await _saveUniqueNormalColorHistory(entry, isPdfOnly ? "" : entry.img);
+  }
+  window._recordHomeTaskHistoryAsync = _recordHomeTaskHistoryAsync;
+
+  window.faydaExecuteThreePartDownload = async function (opts) {
+    const t0 = performance.now();
+    const {
+      blob,
+      filename,
+      taskType = "pdf_to_card",
+      sourceOrigin = "home",
+      jobId = "",
+      itemIndex = 0,
+      fcn = "—",
+      fsnName = "",
+      imgDataUrl = "",
+      snap = null,
+      tgLabel = "",
+      skipAutoTg = false,
+      recordHistory = false,
+      renderMs = 0
+    } = opts || {};
+
+    if (!(blob instanceof Blob) || blob.size < 50) throw new Error("Download buffer unavailable");
+
+    const outName = typeof window.faydaCleanFileName === "function"
+      ? window.faydaCleanFileName(filename || "Document.pdf")
+      : _safeTgDlFileName(filename || "Document.pdf");
+
+    const isPdfTask = taskType === "pdf_download";
+    const recordFormat = isPdfTask ? "pdf_only" : "normal_color_id_card";
+    const idemKey = _buildItemIdempotencyKey({
+      email: (U && U.email) || "guest",
+      taskType,
+      recordFormat,
+      jobId: jobId || `job_${Date.now()}`,
+      itemIndex,
+      fcn,
+      fileName: fsnName || outName,
+      size: blob.size
+    });
+
+    if (!_acquireActionLock(`dl:${idemKey}`, 3000)) return { ok: true, deduped: true };
+
+    const timings = { renderMs: Math.round(renderMs), localWriteMs: 0, uploadMs: 0, tgResponseMs: 0, totalMs: 0 };
+    try {
+      // PART 1: Immediate local save (0 ms wait on Telegram)
+      const tLocalStart = performance.now();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = outName;
+      a.rel = "noopener";
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      timings.localWriteMs = Math.round(performance.now() - tLocalStart);
+
+      // PART 3: Open Downloads / file-access bar with safe fallback
+      _openDownloadsViewSafe(objUrl, outName);
+      setTimeout(() => {
+        try { a.remove(); } catch (_) {}
+        try { URL.revokeObjectURL(objUrl); } catch (_) {}
+      }, 15000);
+
+      // ASYNC HISTORY WRITE (Home-initiated only; strictly skipped on History views/re-downloads)
+      if (sourceOrigin === "home" && recordHistory && !_committedHistoryKeys.has(idemKey)) {
+        queueMicrotask(() => {
+          _recordHomeTaskHistoryAsync({
+            idempotencyKey: idemKey,
+            taskType,
+            recordFormat,
+            sourceOrigin: "home",
+            batchJobId: jobId || null,
+            itemIndex,
+            fcn,
+            file: _cleanDisplayName(fsnName || outName.replace(/\.(?:pdf|png|jpe?g)$/i, "")),
+            img: isPdfTask ? "" : imgDataUrl,
+            snap: isPdfTask ? null : snap,
+            fileSize: blob.size
+          }).catch(() => {});
+        });
+      }
+
+      // PART 2: Parallel Telegram auto-delivery (stream pre-rendered buffer directly, ~5s target)
+      let tgPromise = Promise.resolve({ ok: false, skipped: true });
+      if (!skipAutoTg) {
+        const ma = window._faydaTgMiniApp;
+        const target = String(
+          (ma && ma.chatId) ||
+          (SET && (SET.tgChatId || SET.tgUsername || SET.tgPhone)) ||
+          (U && (U.telegramChatId || U.telegramUsername || U.telegramPhone)) ||
+          (SET && SET.tgMiniAppChatId) ||
+          ""
+        ).trim();
+        const uKey = _tgMatchKey(target);
+        if (target && !(_tgAutoSkipUntil[uKey] && Date.now() < _tgAutoSkipUntil[uKey]) && window.FaydaBridge && typeof window.FaydaBridge.call === "function") {
+          const tUpStart = performance.now();
+          const streamBlob = (/\.pdf$/i.test(outName) || /application\/pdf/i.test(blob.type || ""))
+            ? blob
+            : ((blob._unpaddedBlob instanceof Blob) ? blob._unpaddedBlob : blob);
+          tgPromise = window.FaydaBridge.call("transferTelegram", {
+            target,
+            username: target,
+            chatId: (ma && ma.chatId) || target,
+            miniAppChatId: (ma && ma.chatId) || undefined,
+            file: outName.replace(/\.(?:pdf|png|jpe?g)$/i, ""),
+            filename: outName,
+            caption: tgLabel ? `Fayda ${tgLabel} — ${outName}` : outName,
+            blob: streamBlob,
+            fastStream: "1",
+            timeoutMs: 12000
+          }).then((res) => {
+            timings.uploadMs = Math.round(performance.now() - tUpStart);
+            timings.tgResponseMs = Number((res && res.timings && res.timings.tgUploadMs) || timings.uploadMs);
+            if (res && res.ok) {
+              notify(`✈ Sent ${outName} to Telegram (${(timings.uploadMs / 1000).toFixed(1)}s) ✓`, "ok");
+              if (res.downloadUrl && ma && ma.active) {
+                _openDownloadsViewSafe(objUrl, outName, res.downloadUrl);
+              }
+            } else if (res && res.needsStart) {
+              _tgAutoSkipUntil[uKey] = Date.now() + 45000;
+              notify(res.error || "Open your Telegram bot and tap Start once to receive files", "err");
+            }
+            return res || { ok: false };
+          }).catch((err) => {
+            console.warn("Parallel Telegram delivery error:", err);
+            return { ok: false, error: err && err.message };
+          });
+        }
+      }
+
+      tgPromise.finally(() => {
+        timings.totalMs = Math.round(performance.now() - t0);
+        console.info("[FaydaDownloadTiming]", outName, timings);
+      });
+      return { ok: true, idempotencyKey: idemKey, timings, tgPromise };
+    } finally {
+      setTimeout(() => _releaseActionLock(`dl:${idemKey}`), 1500);
+    }
+  };
+
+  const dlBlob = (blob, n, skipAutoTg = false, tgLabel = "", extraOpts = null) => {
     const outName = typeof window.faydaCleanFileName === "function"
       ? window.faydaCleanFileName(n || "Document.pdf")
       : String(n || "Document.pdf");
-    // Download sends locally + Telegram only (does not add new History row)
-    if (!skipAutoTg && window._faydaTgMiniApp && window._faydaTgMiniApp.active) {
-      window.faydaMiniAppDownload(blob, outName, tgLabel);
+    if (blob instanceof Blob && blob.size >= 50) {
+      window.faydaExecuteThreePartDownload(Object.assign({
+        blob,
+        filename: outName,
+        taskType: /\.pdf$/i.test(outName) && extraOpts && extraOpts.taskType === "pdf_download" ? "pdf_download" : "pdf_to_card",
+        sourceOrigin: (extraOpts && extraOpts.sourceOrigin) || "home",
+        tgLabel,
+        skipAutoTg,
+        recordHistory: Boolean(extraOpts && extraOpts.recordHistory)
+      }, extraOpts || {})).catch(() => {});
       return;
     }
     const url = URL.createObjectURL(blob);
@@ -911,17 +1158,14 @@ let U = Lg("user"),
       try { a.remove(); } catch (_) {}
       try { URL.revokeObjectURL(url); } catch (_) {}
     }, 8000);
-    if (!skipAutoTg && typeof window.faydaAutoSendDownloadToTelegram === "function") {
-      try { window.faydaAutoSendDownloadToTelegram(blob, outName, tgLabel); } catch (_) {}
-    }
   };
 
-  const dl = (u, n, skipAutoTg = false, tgLabel = "") => {
+  const dl = (u, n, skipAutoTg = false, tgLabel = "", extraOpts = null) => {
     const outName = typeof window.faydaCleanFileName === "function"
       ? window.faydaCleanFileName(n || "Document.png")
       : String(n || "Document.png");
     if (typeof u === "string" && /^data:application\/pdf;base64,/i.test(u)) {
-      dlBlob(_b64ToBlob(u, "application/pdf"), outName, skipAutoTg, tgLabel);
+      dlBlob(_b64ToBlob(u, "application/pdf"), outName, skipAutoTg, tgLabel, extraOpts);
       return;
     }
     if (typeof u === "string" && /^data:image\//i.test(u) && /\.png$/i.test(outName) && typeof window.faydaPadPngBlobToMinBytes === "function") {
@@ -935,15 +1179,14 @@ let U = Lg("user"),
           cv.getContext("2d").drawImage(im, 0, 0, cv.width, cv.height);
           pngB = await new Promise(res => cv.toBlob(b => res(b), "image/png"));
         }
-        const target = typeof window.faydaTargetExportBytes === "function" ? window.faydaTargetExportBytes(1) : (5 * 1024 * 1024);
+        const target = typeof window.faydaTargetExportBytes === "function" ? window.faydaTargetExportBytes(1) : (4 * 1024 * 1024);
         const hdPng = await window.faydaPadPngBlobToMinBytes(pngB, target);
-        dlBlob(hdPng, outName, skipAutoTg, tgLabel);
+        dlBlob(hdPng, outName, skipAutoTg, tgLabel, extraOpts);
       }).catch(() => {});
       return;
     }
-    // Download sends locally + Telegram only (does not add new History row)
-    if (!skipAutoTg && window._faydaTgMiniApp && window._faydaTgMiniApp.active) {
-      window.faydaMiniAppDownload(u, outName, tgLabel);
+    if (typeof u === "string" && /^data:/i.test(u)) {
+      fetch(u).then(r => r.blob()).then(b => dlBlob(b, outName, skipAutoTg, tgLabel, extraOpts)).catch(() => {});
       return;
     }
     const a = document.createElement("a");
@@ -1455,12 +1698,17 @@ let U = Lg("user"),
         return await window.faydaCanvasesToA4PdfBlob([a4Canvas], cardCount);
       }
       if (!window.jspdf || !window.jspdf.jsPDF) throw new Error("PDF generator not loaded yet");
-      const jpgUrl = a4Canvas.toDataURL("image/jpeg", 0.99);
-      const d = new window.jspdf.jsPDF({ orientation: "p", unit: "mm", format: "a4", compress: false });
-      d.addImage(jpgUrl, "JPEG", 0, 0, 210, 297, undefined, "NONE");
-      const b = d.output("blob");
-      const target = typeof window.faydaTargetExportBytes === "function" ? window.faydaTargetExportBytes(cardCount) : (5 * 1024 * 1024);
-      return (typeof window.faydaPadPdfBlobToMinBytes === "function") ? await window.faydaPadPdfBlobToMinBytes(b, target) : b;
+      const build = async ({ quality = 0.99, compress = false } = {}) => {
+        const jpgUrl = a4Canvas.toDataURL("image/jpeg", quality);
+        const d = new window.jspdf.jsPDF({ orientation: "p", unit: "mm", format: "a4", compress });
+        d.addImage(jpgUrl, "JPEG", 0, 0, 210, 297, undefined, "NONE");
+        return d.output("blob");
+      };
+      const b = await build({ quality: 0.99, compress: false });
+      if (typeof window.faydaEnforcePdfSizeBounds === "function") {
+        return await window.faydaEnforcePdfSizeBounds(b, { cardCount, rebuildFn: build });
+      }
+      return b;
     }
 
     async function _buildHdNormalCardPdfBlob(opts) {
@@ -2174,66 +2422,79 @@ let U = Lg("user"),
       const maP = (U && U.telegramPhone) ? _normTgPhoneClient(U.telegramPhone) : "";
       const useMiniChatId = (ma && ma.chatId && (cleanTarget === ma.chatId || (maU && cleanTarget === maU) || (maP && cleanTarget === maP))) ? ma.chatId : undefined;
 
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        if (!it) continue;
-        if (it.kind === "message") {
-          try {
-            await api("telegramMessage", {
-              target: username,
-              username,
-              chatId: useMiniChatId || username,
-              miniAppChatId: useMiniChatId,
-              text: it.text,
-              parseMode: it.parseMode || ""
-            });
-          } catch (_) {}
-          continue;
-        }
-        docNum++;
-        if (btnEl) {
-          btnEl.textContent = docsOnly.length > 1
-            ? `Sending ${docNum}/${docsOnly.length}${it.label ? ": " + it.label : ""}…`
-            : "Sending file…";
-        }
-        const uploadBlob = await _compressImageBlobIfLarge(
-          (it.blob && it.blob._unpaddedBlob instanceof Blob) ? it.blob._unpaddedBlob : it.blob,
-          it.filename,
-          3800000
-        );
-        const r = await api(actionName, {
-          target: username,
-          username,
-          chatId: useMiniChatId || username,
-          miniAppChatId: useMiniChatId,
-          file: it.file,
-          filename: it.filename,
-          fcn: it.label || it.caption,
-          caption: it.caption,
-          parseMode: it.parseMode || "",
-          preserveFilename: it.preserveFilename ? "1" : "0",
-          blob: uploadBlob,
-          timeoutMs: 35000
-        });
-        if (r && r.needsStart) {
-          _renderTgStartHint(startBox, r);
-          return { ok: false, needsStart: true };
-        }
-        if (r && r.fallbackShare) {
-          for (const d of docsOnly) {
-            await _shareFileToTelegramFallback(d.blob, d.filename, d.label || d.caption);
-          }
-          return { ok: true, fallback: true, sentTo: lastSentTo, sentDocs: docsOnly };
-        }
-        if (!r || !r.ok) {
-          throw new Error((r && r.error) || `Failed to send ${it.filename} to Telegram`);
-        }
-        if (r.sentTo) lastSentTo = r.sentTo;
-        if (r.fileId || r.downloadUrl) {
-          it._tgFileId = r.fileId || "";
-          it._downloadUrl = r.downloadUrl || "";
-        }
+      const msgItems = items.filter(x => x && x.kind === "message");
+      for (const it of msgItems) {
+        try {
+          await api("telegramMessage", {
+            target: username,
+            username,
+            chatId: useMiniChatId || username,
+            miniAppChatId: useMiniChatId,
+            text: it.text,
+            parseMode: it.parseMode || ""
+          });
+        } catch (_) {}
       }
+
+      // Parallel bounded upload (concurrency 3) using pre-rendered buffers directly
+      const MAX_CONC = Math.min(3, Math.max(1, docsOnly.length));
+      let nextIdx = 0;
+      let doneCnt = 0;
+      let abortResult = null;
+      const runWorker = async () => {
+        while (!abortResult) {
+          const curIdx = nextIdx++;
+          if (curIdx >= docsOnly.length) break;
+          const it = docsOnly[curIdx];
+          if (btnEl) {
+            btnEl.textContent = docsOnly.length > 1
+              ? `Sending ${Math.min(docsOnly.length, doneCnt + 1)}/${docsOnly.length}${it.label ? ": " + it.label : ""}…`
+              : "Sending file…";
+          }
+          const isPdfDoc = /\.pdf$/i.test(String(it.filename || "")) || /application\/pdf/i.test((it.blob && it.blob.type) || "");
+          const uploadBlob = isPdfDoc
+            ? it.blob
+            : ((it.blob && it.blob._unpaddedBlob instanceof Blob) ? it.blob._unpaddedBlob : it.blob);
+          const r = await api(actionName, {
+            target: username,
+            username,
+            chatId: useMiniChatId || username,
+            miniAppChatId: useMiniChatId,
+            file: it.file,
+            filename: it.filename,
+            fcn: it.label || it.caption,
+            caption: it.caption,
+            parseMode: it.parseMode || "",
+            preserveFilename: it.preserveFilename ? "1" : "0",
+            blob: uploadBlob,
+            fastStream: "1",
+            timeoutMs: 15000
+          });
+          if (r && r.needsStart) {
+            _renderTgStartHint(startBox, r);
+            abortResult = { ok: false, needsStart: true };
+            return;
+          }
+          if (r && r.fallbackShare) {
+            for (const d of docsOnly) {
+              await _shareFileToTelegramFallback(d.blob, d.filename, d.label || d.caption);
+            }
+            abortResult = { ok: true, fallback: true, sentTo: lastSentTo, sentDocs: docsOnly };
+            return;
+          }
+          if (!r || !r.ok) {
+            throw new Error((r && r.error) || `Failed to send ${it.filename} to Telegram`);
+          }
+          doneCnt++;
+          if (r.sentTo) lastSentTo = r.sentTo;
+          if (r.fileId || r.downloadUrl) {
+            it._tgFileId = r.fileId || "";
+            it._downloadUrl = r.downloadUrl || "";
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: MAX_CONC }, () => runWorker()));
+      if (abortResult) return abortResult;
       // Telegram send does not create duplicate History rows
       return { ok: true, sentTo: lastSentTo, sentDocs: docsOnly };
     }
@@ -2363,10 +2624,17 @@ let U = Lg("user"),
           const docsOnly = items.filter(x => x && x.kind !== "message" && x.blob);
           const isMiniApp = Boolean(window._faydaTgMiniApp && window._faydaTgMiniApp.active);
 
-          // 1. In standard browsers (PC / Mobile Chrome / Safari), immediately save all files to local device storage!
+          // 1. Immediately save all files locally (0 ms wait on Telegram) + open downloads quick-access bar
           let localSaved = 0;
-          if (!isMiniApp && docsOnly.length) {
+          if (docsOnly.length) {
             localSaved = _savePackToLocalStorage(docsOnly, false);
+            if (docsOnly[0] && docsOnly[0].blob) {
+              try {
+                const firstUrl = URL.createObjectURL(docsOnly[0].blob);
+                _openDownloadsViewSafe(firstUrl, docsOnly[0].filename);
+                setTimeout(() => { try { URL.revokeObjectURL(firstUrl); } catch (_) {} }, 15000);
+              } catch (_) {}
+            }
           }
 
           // 2. Send all files to Telegram when a handle/chatId is available
@@ -3102,7 +3370,10 @@ let U = Lg("user"),
             <p class="d" style="margin:0;">Enter the 6-digit verification code sent to <b>${em}</b>.</p>
             <div>
               <label for="otp-modal-input">6-Digit Code</label>
-              <input id="otp-modal-input" maxlength="6" inputmode="numeric" placeholder="123456" autocomplete="one-time-code">
+              <div class="otp-af-row">
+                <input id="otp-modal-input" name="one-time-code" type="text" maxlength="6" inputmode="numeric" pattern="[0-9]*" placeholder="123456" autocomplete="one-time-code" enterkeyhint="done">
+                <button class="btn o otp-paste-btn" type="button" id="otp-modal-paste" title="Paste OTP from clipboard">📋 Paste</button>
+              </div>
             </div>
             <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:4px;">
               <button class="btn o" type="button" id="otp-modal-cancel">Cancel</button>
@@ -3111,13 +3382,17 @@ let U = Lg("user"),
           </div>
         `);
         const inp = Q("#otp-modal-input");
+        const pasteBtn = Q("#otp-modal-paste");
         const okBtn = Q("#otp-modal-ok");
         const cancelBtn = Q("#otp-modal-cancel");
+        let cleanupSignupAf = null;
         if (inp) {
+          cleanupSignupAf = _attachOtpAutofill(inp, { expectedLen: 6, submitBtn: okBtn, pasteBtn, autoVerify: true });
           setTimeout(() => inp.focus(), 40);
           inp.onkeydown = ev => {
             if (ev.key === "Enter") {
               ev.preventDefault();
+              if (cleanupSignupAf) cleanupSignupAf();
               const val = inp.value.trim();
               closeModal();
               resolve(val);
@@ -3126,6 +3401,7 @@ let U = Lg("user"),
         }
         if (okBtn) {
           okBtn.onclick = () => {
+            if (cleanupSignupAf) cleanupSignupAf();
             const val = inp ? inp.value.trim() : "";
             closeModal();
             resolve(val);
@@ -3133,6 +3409,7 @@ let U = Lg("user"),
         }
         if (cancelBtn) {
           cancelBtn.onclick = () => {
+            if (cleanupSignupAf) cleanupSignupAf();
             closeModal();
             resolve("");
           };
@@ -3373,7 +3650,10 @@ let U = Lg("user"),
           Q("#tg-otp-step").classList.remove("hide");
           Q("#tg-otp-step").style.display = "grid";
         }
-        if (Q("#tg-otp-code")) setTimeout(() => Q("#tg-otp-code").focus(), 40);
+        if (Q("#tg-otp-code")) {
+          _attachOtpAutofill(Q("#tg-otp-code"), { expectedLen: 6, submitBtn: Q("#tg-verify-btn"), pasteBtn: Q("#tg-otp-paste"), autoVerify: true });
+          setTimeout(() => Q("#tg-otp-code").focus(), 40);
+        }
         notify(`Code sent — opening @${botU} ✓`, "ok");
         _openTgBotRedirect(botChatUrl);
       }
@@ -3539,7 +3819,10 @@ let U = Lg("user"),
           Q("#fp-reset-form").style.display = "grid";
         }
         if (btn) btn.textContent = "Resend OTP to Email";
-        if (Q("#fp-otp")) Q("#fp-otp").focus();
+        if (Q("#fp-otp")) {
+          _attachOtpAutofill(Q("#fp-otp"), { expectedLen: 6, nextFocusEl: Q("#fp-new-pw"), pasteBtn: Q("#fp-otp-paste"), autoVerify: false });
+          Q("#fp-otp").focus();
+        }
       } catch (err) {
         console.error("EmailJS reset", err);
         notify(`Email not sent (${err.status || "?"}): ${err.text || err.message || err}`, "err");
@@ -4077,26 +4360,25 @@ try {
 
       const bw = Boolean(Q("#mode") && Q("#mode").value === "bw");
       const batchStartIdx = H.length;
-      const items = await window.runBulkPdfBatch(bw, async (rec, f, idx) => {
+      const _runBatchJobId = "batch_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+      const items = await window.runBulkPdfBatch(bw, async (rec, f, idx, totalCount, jobIdFromBatch) => {
         sel.clear();
         const snapB = typeof window.captureFullRenderSnapshot === "function" ? window.captureFullRenderSnapshot(f, bw) : null;
-        const _bEntry = {
-          clientId: _makeClientId(),
-          email: (U && U.email) || "guest",
+        const itemJobId = jobIdFromBatch || rec.batchJobId || _runBatchJobId;
+        _recordHomeTaskHistoryAsync({
+          taskType: "pdf_to_card",
+          recordFormat: "normal_color_id_card",
+          sourceOrigin: "home",
+          batchJobId: itemJobId,
+          itemIndex: idx,
           fcn: rec.fcn,
           file: _cleanDisplayName(rec.file || rec.fcn),
           kind: "convert",
-          device: _detectDeviceLabel(),
-          tgSent: false,
-          seq: batchStartIdx + idx + 1,
           t: rec.t,
-          ts: rec.t,
-          expiresAt: (rec.t || Date.now()) + _HIST_TTL_MS,
           img: rec.img,
-          hasImg: Boolean(rec.img),
-          snap: snapB
-        };
-        _saveUniqueNormalColorHistory(_bEntry, rec.img).catch(() => {});
+          snap: snapB,
+          fileSize: rec.fileSize || 0
+        }).catch(() => {});
         spend(1, { fcn: rec.fcn, file: rec.file, kind: "card" });
       });
       if (items && items.length) {
@@ -4262,23 +4544,22 @@ try {
           thumbImg = pCv.toDataURL("image/jpeg", 0.85);
         }
         const _fNow = Date.now();
-        const entry = {
-          clientId: _makeClientId(),
-          email: (U && U.email) || "guest",
-          fcn: f.fan_number || f.id_number || (isFreeSwap ? "A4-SWAP" : "—"),
-          file: _cleanDisplayName(f.full_name_en || f.fan_number || (isFreeSwap ? "Mirrored A4" : "Document")),
+        const _sFcn = f.fan_number || f.id_number || (isFreeSwap ? "A4-SWAP" : "—");
+        const _sFile = _cleanDisplayName(f.full_name_en || f.fan_number || (isFreeSwap ? "Mirrored A4" : "Document"));
+        const entry = { fcn: _sFcn, file: _sFile };
+        _recordHomeTaskHistoryAsync({
+          taskType: "pdf_to_card",
+          recordFormat: "normal_color_id_card",
+          sourceOrigin: "home",
+          jobId: _uploadKey || ("single_" + _fNow),
+          itemIndex: 0,
+          fcn: _sFcn,
+          file: _sFile,
           kind: isFreeSwap ? "swap_a4" : "convert",
-          device: _detectDeviceLabel(),
-          tgSent: false,
-          seq: H.length + 1,
           t: _fNow,
-          ts: _fNow,
-          expiresAt: _fNow + _HIST_TTL_MS,
           img: thumbImg,
-          hasImg: Boolean(thumbImg),
           snap: snapS
-        };
-        _saveUniqueNormalColorHistory(entry, thumbImg).catch(() => {});
+        }).catch(() => {});
         if (!isFreeSwap) {
           spend(1, { fcn: entry.fcn, file: entry.file, kind: 'card' });
           if (_uploadKey) _lastPaidUploadKey = _uploadKey;
@@ -4411,19 +4692,36 @@ try {
     if (!entry.device) entry.device = _detectDeviceLabel();
     const thumb = imgOverride === false ? "" : await _makeCloudThumb(imgOverride || entry.img || "");
     const cleanFile = _cleanDisplayName(entry.file || entry.fcn || "Document");
+    const isPdfOnly = entry.recordFormat === "pdf_only" || entry.kind === "otp_pdf" || String(entry.fileExt || "").toLowerCase() === "pdf";
+    const resolvedTaskType = entry.taskType || (isPdfOnly ? "pdf_download" : (entry.kind === "otp_card" ? "fan_to_card" : "pdf_to_card"));
+    const resolvedFormat = entry.recordFormat || (isPdfOnly ? "pdf_only" : "normal_color_id_card");
     const r = await window.FaydaBridge.saveHistory({
       clientId: entry.clientId,
+      idempotencyKey: entry.idempotencyKey || _buildItemIdempotencyKey({
+        email: (U && U.email) || "guest",
+        taskType: resolvedTaskType,
+        recordFormat: resolvedFormat,
+        jobId: entry.batchJobId || entry.clientId,
+        itemIndex: Number(entry.itemIndex || 0),
+        fcn: entry.fcn,
+        fileName: cleanFile
+      }),
+      taskType: resolvedTaskType,
+      recordFormat: resolvedFormat,
+      sourceOrigin: entry.sourceOrigin || "home",
+      batchJobId: entry.batchJobId || null,
+      itemIndex: Number(entry.itemIndex || 0),
       fcn: String(entry.fcn || "—"),
       file: cleanFile,
-      kind: entry.kind || "convert",
-      profileMode: "color",
+      kind: entry.kind || (isPdfOnly ? "otp_pdf" : "convert"),
+      profileMode: isPdfOnly ? "pdf" : "color",
       device: entry.device,
       tgSent: Boolean(entry.tgSent),
       tgFileId: String(entry.tgFileId || ""),
       downloadUrl: String(entry.downloadUrl || ""),
-      fileExt: String(entry.fileExt || ""),
+      fileExt: String(entry.fileExt || (isPdfOnly ? "pdf" : "png")),
       t: tMs,
-      img: thumb || ""
+      img: isPdfOnly ? "" : (thumb || "")
     });
     if (r && r.ok && r.item && r.item.id) {
       entry.cloudId = r.item.id;
@@ -4528,14 +4826,16 @@ try {
       if (!resp.ok) throw new Error(`Download failed (HTTP ${resp.status})`);
       const blob = await resp.blob();
       if (!blob || blob.size < 100) throw new Error("Downloaded file is empty");
-      const u = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = u;
-      a.download = outName;
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => { try { a.remove(); URL.revokeObjectURL(u); } catch (_) {} }, 8000);
+      await window.faydaExecuteThreePartDownload({
+        blob,
+        filename: outName,
+        taskType: ext === "pdf" ? "pdf_download" : "pdf_to_card",
+        sourceOrigin: "history",
+        fcn: rec.fcn || "—",
+        fsnName: outName.replace(/\.(?:pdf|png|jpe?g)$/i, ""),
+        skipAutoTg: true,
+        recordHistory: false
+      });
       if (notifyOnOk) notify(`Downloaded ${outName} ✓`, "ok");
       return true;
     } catch (err) {
@@ -4547,12 +4847,25 @@ try {
 
   const _DOWNLOAD_ONLY_HIST_KINDS = new Set(["download_png", "download_pdf", "download_jpg", "telegram_send"]);
 
+  function _histRecordFormat(rec) {
+    if (!rec || typeof rec !== "object") return "normal_color_id_card";
+    if (rec.recordFormat === "pdf_only" || rec.taskType === "pdf_download") return "pdf_only";
+    const k = String(rec.kind || "").toLowerCase();
+    const ext = String(rec.fileExt || "").toLowerCase();
+    if (k === "otp_pdf" || k === "fan_pdf" || k === "pdf_download" || (ext === "pdf" && !rec.img && !rec.hasImg && !rec.snap)) {
+      return "pdf_only";
+    }
+    return "normal_color_id_card";
+  }
+
   function _histDedupeKey(rec) {
     if (!rec || typeof rec !== "object") return "";
+    const fmt = _histRecordFormat(rec);
+    if (rec.idempotencyKey) return `${fmt}|idem:${String(rec.idempotencyKey)}`;
     const fcnDigits = String(rec.fcn || "").replace(/\D/g, "");
-    if (fcnDigits.length >= 12) return `fcn:${fcnDigits}`;
+    if (fcnDigits.length >= 12) return `${fmt}|fcn:${fcnDigits}`;
     const nm = _cleanDisplayName(rec.file || rec.fcn || "").toLowerCase().replace(/[^a-z0-9\u1200-\u137f]+/g, "");
-    return nm && nm !== "document" ? `name:${nm}` : "";
+    return nm && nm !== "document" ? `${fmt}|name:${nm}` : "";
   }
 
   function _dedupeHistoryArray(list) {
@@ -4589,11 +4902,15 @@ try {
 
   async function _saveUniqueNormalColorHistory(entry, rawColorImg = "") {
     if (!entry || typeof entry !== "object") return entry;
+    if (entry.sourceOrigin === "history") return entry;
     entry.file = _cleanDisplayName(entry.file || entry.fcn || "Document");
-    entry.profileMode = "color";
-    let colorImg = rawColorImg || entry.img || "";
-    // Ensure the single saved History master copy is ALWAYS normal color PNG (not B&W)
-    if (entry.snap && entry.snap.fields && entry.snap.bw && typeof window.renderSnapshotToDataUrl === "function") {
+    const isPdfOnly = _histRecordFormat(entry) === "pdf_only";
+    entry.recordFormat = isPdfOnly ? "pdf_only" : "normal_color_id_card";
+    entry.profileMode = isPdfOnly ? "pdf" : "color";
+    entry.fileExt = isPdfOnly ? "pdf" : (entry.fileExt || "png");
+    let colorImg = isPdfOnly ? "" : (rawColorImg || entry.img || "");
+    // Ensure the single saved ID Card History master copy is ALWAYS normal color PNG (not B&W)
+    if (!isPdfOnly && entry.snap && entry.snap.fields && entry.snap.bw && typeof window.renderSnapshotToDataUrl === "function") {
       try {
         const colorSnap = { ...entry.snap, bw: false, whiteHalo: false };
         const renderedColor = await window.renderSnapshotToDataUrl(colorSnap, window.TPL, { bw: false, whiteHalo: false });
@@ -4616,7 +4933,12 @@ try {
       const ex = H[existingIdx];
       ex.file = entry.file;
       if (entry.fcn && entry.fcn !== "—") ex.fcn = entry.fcn;
-      ex.profileMode = "color";
+      ex.recordFormat = entry.recordFormat;
+      ex.taskType = entry.taskType || ex.taskType;
+      ex.idempotencyKey = entry.idempotencyKey || ex.idempotencyKey;
+      ex.batchJobId = entry.batchJobId || ex.batchJobId;
+      ex.profileMode = isPdfOnly ? "pdf" : "color";
+      ex.fileExt = entry.fileExt || ex.fileExt;
       ex.t = entry.t || Date.now();
       ex.ts = entry.ts || ex.t;
       ex.expiresAt = (ex.t || Date.now()) + _HIST_TTL_MS;
@@ -4715,6 +5037,11 @@ try {
         tgFileId: String(cm.tgFileId || (local && local.tgFileId) || ""),
         downloadUrl: String(cm.downloadUrl || (local && local.downloadUrl) || ""),
         fileExt: String(cm.fileExt || (local && local.fileExt) || ""),
+        idempotencyKey: String(cm.idempotencyKey || (local && local.idempotencyKey) || ""),
+        taskType: String(cm.taskType || (local && local.taskType) || ""),
+        recordFormat: String(cm.recordFormat || (local && local.recordFormat) || ""),
+        batchJobId: cm.batchJobId || (local && local.batchJobId) || null,
+        itemIndex: Number(cm.itemIndex ?? (local && local.itemIndex) ?? 0),
         hasImg: Boolean(cm.hasImg || (local && local.img) || (cm.tgFileId && /\.(?:png|jpe?g)$/i.test(String(cm.file || ""))) || (cm.fileExt && /^(?:png|jpe?g)$/i.test(String(cm.fileExt)))),
         img: (local && local.img) || "",
         snap: (local && local.snap) || null,
@@ -5248,7 +5575,9 @@ async function rerenderAllHistoryToCurrentTemplate() {
         : (hasTgFile
             ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><a href="#" data-dlfile="${k}" style="color:var(--brand);font-weight:700;text-decoration:none">↓ ${_fileExtLbl}</a><a href="#" data-tg="${k}" style="color:#0284c7;font-weight:700;text-decoration:none">✈ TG</a></div>`
             : `<span style="color:${h.tgSent ? "#0369a1" : "#b45309"};font-size:12px;font-weight:600" title="${h.tgSent ? "Copy saved in Telegram chat" : "No stored file found — re-convert or check Telegram"}">${h.tgSent ? "In Telegram" : "No image"}</span>`);
-      return `<tr><td><label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0"><input type="checkbox" data-k="${k}" ${sel.has(k) ? "checked" : ""} style="width:auto"><b>#${k + 1}</b>${rowBadge}</label></td><td style="word-break:break-word;overflow-wrap:anywhere"><b>${_escTgHtml(dispFile)}</b><br><small style="color:var(--muted)">${_escTgHtml(h.fcn || "—")}</small>${previewBox}</td><td>${_kindBadgeHtml(h.kind, h.tgSent)}${devTxt}</td><td>${_fmtHistDate(h)}<br><small style="color:${leftColor};font-weight:600;white-space:nowrap">${leftLabel}</small></td><td>${dlLinks}</td></tr>`;
+      const _isPdfFmt = _histRecordFormat(h) === "pdf_only";
+      const _fmtBadge = `<span class="v559-type-pill${_isPdfFmt ? " is-pdf" : " is-card"}">${_isPdfFmt ? "PDF" : "ID Card"}</span>`;
+      return `<tr><td><label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0"><input type="checkbox" data-k="${k}" ${sel.has(k) ? "checked" : ""} style="width:auto"><b>#${k + 1}</b>${rowBadge}</label></td><td style="word-break:break-word;overflow-wrap:anywhere"><b>${_escTgHtml(dispFile)}</b><br><small style="color:var(--muted)">${_escTgHtml(h.fcn || "—")} ${_fmtBadge}</small>${previewBox}</td><td>${_kindBadgeHtml(h.kind, h.tgSent)}${devTxt}</td><td>${_fmtHistDate(h)}<br><small style="color:${leftColor};font-weight:600;white-space:nowrap">${leftLabel}</small></td><td>${dlLinks}</td></tr>`;
     }).join("") : `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px">No history in the last 7 days.</td></tr>`;
     Q("#hp").textContent = `Page ${pg + 1} of ${Math.max(1, Math.ceil(H.length / rp))}`;
     Q("#sl").innerHTML = `Selected: <b>${sel.size}</b>/5`;
@@ -5327,6 +5656,7 @@ async function rerenderAllHistoryToCurrentTemplate() {
       if (typeof window.openFaydaTelegramSend === "function") {
         window.openFaydaTelegramSend({
           mode: "card",
+          sourceOrigin: "history",
           title: "Download All",
           subtitle: _tName,
           img: _tImg,
@@ -5346,7 +5676,7 @@ async function rerenderAllHistoryToCurrentTemplate() {
       if (!_dImg) return notify("Card image unavailable", "err");
       const _dPaid = await window.faydaEnsureEditDownloadPaid([_dRec], "download");
       if (!_dPaid || !_dPaid.ok) return;
-      dl(_dImg, `${_cleanDisplayName(_dRec.file || _dRec.fcn)}.png`, false, "ID Card (PNG)");
+      dl(_dImg, `${_cleanDisplayName(_dRec.file || _dRec.fcn)}.png`, false, "ID Card (PNG)", { sourceOrigin: "history", recordHistory: false, fcn: _dRec.fcn || "—" });
       return;
     }
     if (dp) {
@@ -5361,12 +5691,12 @@ async function rerenderAllHistoryToCurrentTemplate() {
       try {
         if (typeof window.faydaCardImageToPdfBlob === "function") {
           const blob = await window.faydaCardImageToPdfBlob(_pImg);
-          dlBlob(blob, _pName, false, "ID Card (PDF)");
+          dlBlob(blob, _pName, false, "ID Card (PDF)", { sourceOrigin: "history", recordHistory: false, fcn: _pRec.fcn || "—" });
           notify("PDF downloaded ✓", "ok");
         } else if (window.jspdf && window.jspdf.jsPDF) {
           const pdfDoc = new window.jspdf.jsPDF({ orientation: "l", unit: "mm", format: [179, 54], compress: false });
           pdfDoc.addImage(_pImg, "JPEG", 0, 0, 179, 54);
-          dlBlob(pdfDoc.output("blob"), _pName, false, "ID Card (PDF)");
+          dlBlob(pdfDoc.output("blob"), _pName, false, "ID Card (PDF)", { sourceOrigin: "history", recordHistory: false, fcn: _pRec.fcn || "—" });
           notify("PDF downloaded ✓", "ok");
         } else {
           notify("PDF library failed to load", "err");
@@ -6210,6 +6540,187 @@ async function rerenderAllHistoryToCurrentTemplate() {
     _selectTemplateCard(b.dataset.t);
   };
 
+  /* ---------- v560: Universal OTP Autofill Engine (WebOTP + iOS/Android SMS + Smart Paste + Clipboard + Auto-Verify) ---------- */
+  let _activeOtpAbort = null;
+  function _stopActiveWebOtp() {
+    if (_activeOtpAbort) {
+      try { _activeOtpAbort.abort(); } catch (_) {}
+      _activeOtpAbort = null;
+    }
+  }
+
+  function _extractOtpCodeFromText(raw, expectedLen = 6) {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    // Direct numeric code (4-8 digits, avoiding 16-digit FAN or 9-12 digit phone numbers)
+    const directDigits = text.replace(/[\s-]+/g, "");
+    if (/^\d{4,8}$/.test(directDigits)) return directDigits.slice(0, expectedLen);
+    // Prefer exact 6-digit token near OTP/code/verification/Fayda keywords (English, Amharic, Oromo)
+    const kwRe = /(?:otp|code|verification|verify|pin|fayda|ፋይዳ|ኮድ|ማረጋገጫ|koodii)[^\d]{0,24}(\d{4,8})\b/i;
+    const kwM = kwRe.exec(text);
+    if (kwM && kwM[1]) return kwM[1].slice(0, expectedLen);
+    // Otherwise pick standalone 6-digit token (not part of a 16-digit FAN or +251 phone number)
+    const cleaned = text.replace(/(?:\+?251|0)[79]\d{8}\b/g, " ").replace(/\b\d{12,20}\b/g, " ");
+    const exact6 = cleaned.match(/\b(\d{6})\b/);
+    if (exact6 && exact6[1]) return exact6[1];
+    const any4to8 = cleaned.match(/\b(\d{4,8})\b/);
+    return (any4to8 && any4to8[1]) ? any4to8[1].slice(0, expectedLen) : "";
+  }
+
+  function _attachOtpAutofill(inp, opts = {}) {
+    if (!inp) return () => {};
+    const expectedLen = Number(opts.expectedLen || 6);
+    const autoSubmitBtn = opts.submitBtn || null;
+    const nextFocusEl = opts.nextFocusEl || null;
+    const autoVerify = opts.autoVerify !== false;
+    const pasteBtn = opts.pasteBtn || null;
+    let submittedCode = "";
+
+    // Ensure native iOS/Android SMS & keyboard autofill attributes are always set
+    inp.setAttribute("autocomplete", "one-time-code");
+    inp.setAttribute("inputmode", "numeric");
+    inp.setAttribute("pattern", "[0-9]*");
+    inp.setAttribute("enterkeyhint", nextFocusEl ? "next" : "done");
+    inp.setAttribute("autocorrect", "off");
+    inp.setAttribute("autocapitalize", "off");
+    inp.setAttribute("spellcheck", "false");
+    if (!inp.getAttribute("name")) inp.setAttribute("name", "one-time-code");
+
+    const applyCode = (rawText, sourceLabel = "autofill") => {
+      const code = _extractOtpCodeFromText(rawText, expectedLen);
+      if (!code || code.length < 4) return false;
+      inp.value = code;
+      try { inp.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
+      if (sourceLabel && sourceLabel !== "typing") {
+        notify(`OTP autofilled (${code}) ✓`, "ok");
+      }
+      if (code.length >= expectedLen) {
+        if (nextFocusEl && document.body.contains(nextFocusEl)) {
+          setTimeout(() => { try { nextFocusEl.focus(); } catch (_) {} }, 80);
+        } else if (autoVerify && autoSubmitBtn && !autoSubmitBtn.disabled && submittedCode !== code) {
+          submittedCode = code;
+          setTimeout(() => {
+            if (document.body.contains(autoSubmitBtn) && !autoSubmitBtn.disabled && inp.value.replace(/\D/g, "") === code) {
+              autoSubmitBtn.click();
+            }
+          }, 180);
+        }
+      }
+      return true;
+    };
+
+    // 1. Input handler: strips non-digits, handles OS autofill drop-in (iOS/Android keyboard bar) & triggers auto-verify
+    inp.oninput = (ev) => {
+      const rawVal = String(inp.value || "");
+      const extracted = rawVal.length > expectedLen ? _extractOtpCodeFromText(rawVal, expectedLen) : rawVal.replace(/\D/g, "").slice(0, expectedLen);
+      if (extracted !== rawVal) inp.value = extracted;
+      if (extracted.length === expectedLen) {
+        const isAutoDrop = Boolean(ev && (ev.inputType === "insertReplacementText" || ev.inputType === "insertFromPaste" || !ev.inputType));
+        if (nextFocusEl && document.body.contains(nextFocusEl)) {
+          setTimeout(() => { try { nextFocusEl.focus(); } catch (_) {} }, 80);
+        } else if (autoVerify && autoSubmitBtn && !autoSubmitBtn.disabled && submittedCode !== extracted) {
+          submittedCode = extracted;
+          setTimeout(() => {
+            if (document.body.contains(autoSubmitBtn) && !autoSubmitBtn.disabled && inp.value.replace(/\D/g, "") === extracted) {
+              autoSubmitBtn.click();
+            }
+          }, isAutoDrop ? 140 : 220);
+        }
+      } else {
+        submittedCode = "";
+      }
+    };
+
+    // 2. Smart Paste handler: extracts 6-digit OTP even from a full copied SMS/Telegram message
+    inp.onpaste = (ev) => {
+      try {
+        const clip = (ev.clipboardData || window.clipboardData) && (ev.clipboardData || window.clipboardData).getData("text");
+        const code = _extractOtpCodeFromText(clip, expectedLen);
+        if (code && code.length >= 4) {
+          ev.preventDefault();
+          applyCode(code, "paste");
+        }
+      } catch (_) {}
+    };
+
+    // 3. One-tap Paste OTP button (reliable on iOS/Android/Telegram WebView with user gesture)
+    if (pasteBtn) {
+      pasteBtn.onclick = async () => {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+            const clipTxt = await navigator.clipboard.readText();
+            if (applyCode(clipTxt, "clipboard")) return;
+            notify("No 6-digit OTP found in clipboard", "err");
+            return;
+          }
+          const tg = window.Telegram && window.Telegram.WebApp;
+          if (tg && typeof tg.readTextFromClipboard === "function") {
+            tg.readTextFromClipboard((clipTxt) => {
+              if (!applyCode(clipTxt, "clipboard")) {
+                notify("No 6-digit OTP found in clipboard", "err");
+              }
+            });
+            return;
+          }
+          inp.focus();
+          notify("Long-press the box and tap Paste", "ok");
+        } catch (_) {
+          inp.focus();
+          notify("Clipboard access blocked — long-press input and tap Paste", "ok");
+        }
+      };
+    }
+
+    // 4. WebOTP API (Automatic SMS OTP read on Android Chrome / supported mobile browsers)
+    _stopActiveWebOtp();
+    if ("OTPCredential" in window && navigator.credentials && typeof navigator.credentials.get === "function") {
+      try {
+        const ac = new AbortController();
+        _activeOtpAbort = ac;
+        const timer = setTimeout(() => { try { ac.abort(); } catch (_) {} }, 180000);
+        navigator.credentials.get({ otp: { transport: ["sms"] }, signal: ac.signal })
+          .then((cred) => {
+            clearTimeout(timer);
+            if (_activeOtpAbort === ac) _activeOtpAbort = null;
+            if (cred && cred.code && document.body.contains(inp)) {
+              applyCode(cred.code, "webotp");
+            }
+          })
+          .catch(() => {
+            clearTimeout(timer);
+            if (_activeOtpAbort === ac) _activeOtpAbort = null;
+          });
+      } catch (_) {}
+    }
+
+    // 5. Silent clipboard check when returning from SMS / Telegram / Email app (only if permission already granted)
+    const onReturnCheck = async () => {
+      if (document.visibilityState !== "visible") return;
+      if (!document.body.contains(inp) || (inp.value && inp.value.trim().length >= 4)) return;
+      if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") return;
+      try {
+        if (navigator.permissions && typeof navigator.permissions.query === "function") {
+          const perm = await navigator.permissions.query({ name: "clipboard-read" }).catch(() => null);
+          if (!perm || perm.state !== "granted") return;
+        } else {
+          return;
+        }
+        const txt = await navigator.clipboard.readText().catch(() => "");
+        if (txt) applyCode(txt, "clipboard");
+      } catch (_) {}
+    };
+    document.addEventListener("visibilitychange", onReturnCheck);
+    window.addEventListener("focus", onReturnCheck);
+
+    const cleanup = () => {
+      _stopActiveWebOtp();
+      document.removeEventListener("visibilitychange", onReturnCheck);
+      window.removeEventListener("focus", onReturnCheck);
+    };
+    inp._cleanupOtpAutofill = cleanup;
+    return cleanup;
+  }
+
   /* FAN → OTP → PDF */
   function _makeSampleFaydaPdfBase64(fanStr) {
     const safeFan = String(fanStr || "").replace(/[^0-9]/g, "");
@@ -6305,10 +6816,23 @@ async function rerenderAllHistoryToCurrentTemplate() {
       }
       const apiFileName = (snapData && snapData.pfPdfFilename) ? snapData.pfPdfFilename : st.pfPdfFilename;
       const outName = (typeof window.faydaCleanFileName === "function") ? window.faydaCleanFileName(apiFileName || fanDigits, "pdf") : `${fanDigits}.pdf`;
-      dlBlob(blob, outName);
+      const _boundedPdf = (typeof window.faydaEnforcePdfSizeBounds === "function")
+        ? await window.faydaEnforcePdfSizeBounds(blob, { cardCount: 1, enforceSingleFloor: false })
+        : blob;
+      await window.faydaExecuteThreePartDownload({
+        blob: _boundedPdf,
+        filename: outName,
+        taskType: "pdf_download",
+        sourceOrigin: "home",
+        jobId: srcSid || fanDigits,
+        itemIndex: 0,
+        fcn: fanDigits,
+        fsnName: outName.replace(/\.pdf$/i, ""),
+        tgLabel: "Official PDF",
+        recordHistory: true
+      });
       if (neededEtb > 0) {
         spend(1, { fcn: fanDigits, file: outName, kind: "fan_pdf" }, neededEtb);
-        if (typeof window.faydaRecordDownloadHistory === "function") window.faydaRecordDownloadHistory("otp_pdf", outName, { fcn: fanDigits });
         _markOtpPaid(srcSid, neededEtb, "pdf", flowKey);
         notify(`Fayda PDF downloaded (${neededEtb} ETB) ✓`, "ok");
       } else {
@@ -6367,7 +6891,11 @@ async function rerenderAllHistoryToCurrentTemplate() {
         `<span>Status: <b style="color:var(--ok-fg)">OTP Active</b></span></div>` +
         `<div style="background:var(--ok-bg);color:var(--ok-fg);border-radius:10px;padding:8px 12px;font-size:12.5px;font-weight:600;margin-bottom:12px">${phoneNotice}</div>` +
         `<label for="${prefix}-otp">OTP Verification Code</label>` +
-        `<input id="${prefix}-otp" maxlength="8" inputmode="numeric" autocomplete="one-time-code" placeholder="Enter 6-digit OTP"><br><br>` +
+        `<div class="otp-af-row">` +
+        `<input id="${prefix}-otp" name="one-time-code" type="text" maxlength="8" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" enterkeyhint="done" placeholder="Enter 6-digit OTP">` +
+        `<button class="btn o otp-paste-btn" type="button" id="${prefix}-otp-paste" title="Auto-paste OTP from clipboard">📋 Paste</button>` +
+        `</div>` +
+        `<small style="display:block;color:var(--muted);margin:6px 0 12px;font-size:12px">Auto-fills from SMS or paste full SMS text — verifies automatically.</small>` +
         `<button class="btn primary" type="button" id="${prefix}-p2" style="width:100%">Verify OTP</button>` +
         `<button class="btn o" type="button" id="${prefix}-back" style="width:100%;margin-top:8px">Change Number / Resend OTP</button>`;
     } else if (st.step === 3) {
@@ -6458,14 +6986,16 @@ async function rerenderAllHistoryToCurrentTemplate() {
     }
 
     const backBtn = container.querySelector("#" + prefix + "-back");
-    if (backBtn) backBtn.onclick = () => { _resetOtpSess(fk); _syncOtpView(fk); };
+    if (backBtn) backBtn.onclick = () => { _stopActiveWebOtp(); _resetOtpSess(fk); _syncOtpView(fk); };
 
     const otpInp = container.querySelector("#" + prefix + "-otp");
+    const otpPasteBtn = container.querySelector("#" + prefix + "-otp-paste");
     const b2 = container.querySelector("#" + prefix + "-p2");
     if (b2 && otpInp) {
-      otpInp.oninput = e => { e.target.value = e.target.value.replace(/\D/g, ""); };
+      const cleanupOtpAf = _attachOtpAutofill(otpInp, { expectedLen: 6, submitBtn: b2, pasteBtn: otpPasteBtn, autoVerify: true });
       otpInp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); b2.click(); } };
       b2.onclick = async () => {
+        if (typeof cleanupOtpAf === "function") cleanupOtpAf();
         const otp = otpInp.value.replace(/\D/g, "").trim();
         if (!/^\d{4,8}$/.test(otp)) return notify("Enter the numeric OTP code", "err");
         if (!st.pfSessionId) { _resetOtpSess(fk); _syncOtpView(fk); return notify("Session expired — request a new OTP.", "err"); }
@@ -6566,26 +7096,19 @@ async function rerenderAllHistoryToCurrentTemplate() {
           if (res) {
             if (!alreadyRecorded) {
               const f = res.fields || {};
-              const nowMs = Date.now();
-              const modeStr = window._bwProfile ? (window._whitePhotoHalo ? "bw-halo" : "bw") : (window._whitePhotoHalo ? "color-halo" : "color");
-              const entry = {
-                email: (U && U.email) || "guest",
-                clientId: _makeClientId(),
+              _recordHomeTaskHistoryAsync({
+                taskType: "fan_to_card",
+                recordFormat: "normal_color_id_card",
+                sourceOrigin: "home",
+                jobId: st.pfSessionId || st.pf || `fan_${Date.now()}`,
+                itemIndex: 0,
                 fcn: f.fan_number || st.pf || "—",
                 file: _cleanDisplayName(f.full_name_en || st.pf || "Document"),
                 kind: "otp_card",
-                device: _detectDeviceLabel(),
-                tgSent: false,
-                seq: H.length + 1,
-                t: nowMs,
-                ts: nowMs,
-                expiresAt: nowMs + _HIST_TTL_MS,
-                profileMode: modeStr,
+                t: Date.now(),
                 img: res.img || "",
-                hasImg: Boolean(res.img),
                 snap: res.snap || null
-              };
-              _saveUniqueNormalColorHistory(entry, entry.img).catch(() => {});
+              }).catch(() => {});
             }
             if (neededEtb > 0) {
               spend(1, { fcn: (res.fields && res.fields.fan_number) || st.pf || "—", file: (st.pf || "otp") + "_card", kind: "fan_card" }, neededEtb);
@@ -6850,7 +7373,7 @@ async function rerenderAllHistoryToCurrentTemplate() {
   const RENDER_API_URL = "https://fayda-render-api.onrender.com";
   window.FAYDA_V522_CONFIG = Object.assign(
     {
-      version: "556",
+      version: "560",
       renderApiUrl: RENDER_API_URL,
       renderMaxSeconds: 10,
       targetMbPerId: 4,
@@ -7529,8 +8052,13 @@ async function rerenderAllHistoryToCurrentTemplate() {
 
       const boldEl = tds[1].querySelector("b, strong");
       const subEl = tds[1].querySelector("small");
+      const typePillOrig = tds[1].querySelector(".v559-type-pill");
       const topTxt = boldEl ? boldEl.textContent.trim() : (tds[1].textContent || "").trim().split("\n")[0];
-      const subTxt = subEl ? subEl.textContent.trim() : "";
+      const subClone = subEl ? subEl.cloneNode(true) : null;
+      if (subClone) {
+        subClone.querySelectorAll(".v559-type-pill").forEach(el => el.remove());
+      }
+      const subTxt = subClone ? subClone.textContent.trim() : "";
       tds[1].innerHTML = "";
       const tSpan = document.createElement("span");
       tSpan.className = "v522-hist-title";
@@ -7543,10 +8071,11 @@ async function rerenderAllHistoryToCurrentTemplate() {
         tSpan.appendChild(bwBadge);
       }
       tds[1].appendChild(tSpan);
-      if (subTxt) {
+      if (subTxt || typePillOrig) {
         const sSpan = document.createElement("span");
         sSpan.className = "v522-hist-sub";
-        sSpan.textContent = subTxt;
+        if (subTxt) sSpan.appendChild(document.createTextNode(subTxt + " "));
+        if (typePillOrig) sSpan.appendChild(typePillOrig);
         tds[1].appendChild(sSpan);
       }
 
