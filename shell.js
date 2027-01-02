@@ -6850,7 +6850,7 @@ async function rerenderAllHistoryToCurrentTemplate() {
   const RENDER_API_URL = "https://fayda-render-api.onrender.com";
   window.FAYDA_V522_CONFIG = Object.assign(
     {
-      version: "556",
+      version: "557",
       renderApiUrl: RENDER_API_URL,
       renderMaxSeconds: 10,
       targetMbPerId: 4,
